@@ -19,7 +19,33 @@ async function handleRequest(request, env, ctx) {
 
     switch (realPathname) {
         case '/register': {
-            return handler.register(searchParams)
+            const contentType = request.headers.get('content-type') || ''
+            let requestBody = {}
+            
+            try {
+                if (contentType.includes('application/json')) {
+                    const body = await request.json()
+                    Object.keys(body).forEach(key => { requestBody[key.toLowerCase()] = body[key] })
+                } else if (contentType.includes('application/x-www-form-urlencoded')) {
+                    const formData = await request.formData()
+                    formData.forEach((value, key) => { requestBody[key.toLowerCase()] = value })
+                } else {
+                    searchParams.forEach((value, key) => { requestBody[key.toLowerCase()] = value })
+                }
+            } catch (error) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': `request bind failed: ${error}`,
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            return handler.register(requestBody)
         }
         case '/ping': {
             return handler.ping(searchParams)
@@ -55,6 +81,10 @@ async function handleRequest(request, env, ctx) {
             const pathParts = realPathname.split('/')
 
             if (pathParts[1]) {
+                if (pathParts[1] === 'register') {
+                    return handler.registerCheck(pathParts[2])
+                }
+
                 if (!util.validateBasicAuth(request, basicAuth)) {
                     return new Response('Unauthorized', {
                         status: 401,
@@ -69,18 +99,18 @@ async function handleRequest(request, env, ctx) {
                     return handler.mcp(request, pathParts[2])
                 }
 
-                const contentType = request.headers.get('content-type')
+                const contentType = request.headers.get('content-type') || ''
                 let requestBody = {}
 
                 try {
-                    if (contentType && contentType.includes('application/json')) {
+                    if (contentType.includes('application/json')) {
                         requestBody = await request.json()
 
                         requestBody = Object.keys(requestBody).reduce((obj, key) => {
                             obj[key.toLowerCase()] = requestBody[key]
                             return obj
                         }, {})
-                    } else if (contentType && contentType.includes('application/x-www-form-urlencoded')) {
+                    } else if (contentType.includes('application/x-www-form-urlencoded')) {
                         const formData = await request.formData()
                         formData.forEach((value, key) => { requestBody[key.toLowerCase()] = value })
 
@@ -266,16 +296,17 @@ async function handleRequest(request, env, ctx) {
 
 class Handler {
     constructor(db, options) {
-        this.version = 'v2.3.4'
-        this.build = '2026-09-12 17:45:41'
+        this.version = 'v2.3.6'
+        this.build = '2026-11-29 00:25:39'
         this.arch = 'js'
-        this.commit = '3db0918856d5aca4d141300c84d5c7a9f851ba44'
+        this.commit = '1708a0ff9a1153c5570402970f4373ae938f700b'
         this.allowNewDevice = options.allowNewDevice
         this.allowQueryNums = options.allowQueryNums
 
         this.register = async (parameters) => {
-            const deviceToken = parameters.get('devicetoken')
-            let key = parameters.get('key')
+            const deviceToken = parameters.device_token || parameters.devicetoken
+            let key = parameters.device_key || parameters.key
+            const deviceType = (parameters.device_type || 'ios').toLowerCase()
 
             if (!deviceToken) {
                 return new Response(JSON.stringify({
@@ -303,6 +334,19 @@ class Handler {
                 })
             }
 
+            if (deviceType !== 'ios' && deviceType !== 'watchos') {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': `invalid device type: ${parameters.device_type}`,
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json'
+                    }
+                })
+            }
+
             if (!(key && await db.deviceTokenByKey(key) != undefined)) {
                 if (this.allowNewDevice) {
                     key = await util.newShortUUID()
@@ -319,7 +363,7 @@ class Handler {
                 }
             }
 
-            await db.saveDeviceTokenByKey(key, deviceToken)
+            await db.saveDeviceTokenByKey(key, deviceToken, deviceType)
 
             return new Response(JSON.stringify({
                 'code': 200,
@@ -329,12 +373,65 @@ class Handler {
                     'key': key,
                     'device_key': key,
                     'device_token': deviceToken,
+                    'device_type': deviceType,
                 },
             }), {
                 status: 200,
                 headers: {
                     'content-type': 'application/json',
                 }
+            })
+        }
+
+        this.registerCheck = async (parameters) => {
+            if (!parameters) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': 'device key is empty',
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json'
+                    }
+                })
+            }
+
+            const deviceInfo = await db.deviceTokenByKey(parameters)
+            
+            if (deviceInfo === undefined) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': `failed to get [${parameters}] device token from database`,
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            if (!deviceInfo.token) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': 'device token invalid',
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            return new Response(JSON.stringify({
+                'code': 200,
+                'message': 'success',
+                'timestamp': util.getTimestamp(),
+            }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
             })
         }
 
@@ -380,9 +477,9 @@ class Handler {
         }
 
         this.push = async (parameters) => {
-            const deviceToken = await db.deviceTokenByKey(parameters.device_key)
+            const deviceInfo = await db.deviceTokenByKey(parameters.device_key)
 
-            if (deviceToken === undefined) {
+            if (deviceInfo === undefined) {
                 return new Response(JSON.stringify({
                     'code': 400,
                     'message': `failed to get device token: failed to get [${parameters.device_key}] device token from database`,
@@ -395,10 +492,10 @@ class Handler {
                 })
             }
 
-            if (!deviceToken) {
+            if (!deviceInfo.token) {
                 return new Response(JSON.stringify({
                     'code': 400,
-                    'message': 'device token invalid',
+                    'message': 'failed to get device token: device token invalid',
                     'timestamp': util.getTimestamp(),
                 }), {
                     status: 400,
@@ -497,17 +594,18 @@ class Handler {
                 'ttl': ttl,
             }
 
+            const apns = new APNs(db)
+
             const headers = {
-                'apns-topic': undefined,
+                'apns-topic':  (deviceInfo.type === 'watchos') ? apns.WATCH_TOPIC : apns.TOPIC,
                 'apns-id': undefined,
                 'apns-collapse-id': id,
                 'apns-priority': undefined,
                 'apns-expiration': undefined,
                 'apns-push-type': (_delete) ? 'background' : 'alert',
             }
-
-            const apns = new APNs(db)
-            const response = await apns.push(deviceToken, headers, aps)
+            
+            const response = await apns.push(deviceInfo.token, headers, aps)
 
             if (response.status === 200) {
                 return new Response(JSON.stringify({
@@ -531,7 +629,7 @@ class Handler {
                 }
 
                 if ((response.status === 410) || ((response.status === 400) && (message.includes('BadDeviceToken')))) {
-                    await db.saveDeviceTokenByKey(parameters.device_key, '')
+                    await db.saveDeviceTokenByKey(parameters.device_key, '', deviceInfo.type)
                 }
 
                 return new Response(JSON.stringify({
@@ -632,8 +730,8 @@ class Handler {
                                 },
                             },
                             'serverInfo': {
-                                name: deviceKey ? 'Bark MCP Server (Specific)' : 'Bark MCP Server',
-                                version: this.version,
+                               'name': deviceKey ? 'Bark MCP Server (Specific)' : 'Bark MCP Server',
+                                'version': this.version,
                             },
                         }
                     }), {
@@ -853,6 +951,10 @@ class Handler {
 
 class APNs {
     constructor(db) {
+        this.TOPIC = 'me.fin.bark'
+        this.WATCH_TOPIC = 'me.fin.bark.watch'
+        this.APNS_HOST_NAME = 'api.push.apple.com'
+
         const generateAuthToken = async () => {
             const TOKEN_KEY = `
             -----BEGIN PRIVATE KEY-----
@@ -899,14 +1001,12 @@ class APNs {
         }
 
         this.push = async (deviceToken, headers, aps) => {
-            const TOPIC = 'me.fin.bark'
-            const APNS_HOST_NAME = 'api.push.apple.com'
             const AUTHENTICATION_TOKEN = await getAuthToken()
 
-            return await fetch(`https://${APNS_HOST_NAME}/3/device/${deviceToken}`, {
+            return await fetch(`https://${this.APNS_HOST_NAME}/3/device/${deviceToken}`, {
                 method: 'POST',
                 headers: JSON.parse(JSON.stringify({
-                    'apns-topic': headers['apns-topic'] || TOPIC,
+                    'apns-topic': headers['apns-topic'] || this.TOPIC,
                     'apns-id': headers['apns-id'] || undefined,
                     'apns-collapse-id': headers['apns-collapse-id'] || undefined,
                     'apns-priority': (headers['apns-priority'] > 0) ? headers['apns-priority'] : undefined,
@@ -922,16 +1022,21 @@ class APNs {
 }
 
 let cachedAuthToken = {}
-let cachedDeviceToken = {}
+let cachedDeviceInfo = {}
 let cachedMCPSession = {}
 
 class Database {
     constructor(env) {
         const db = env.database
+        const isDatabaseInitialized = env.DATABASE_INITIALIZED_FLAG
 
-        db.exec('CREATE TABLE IF NOT EXISTS `devices` (`id` INTEGER PRIMARY KEY, `key` VARCHAR(255) NOT NULL, `token` VARCHAR(255) NOT NULL, UNIQUE (`key`))')
-        db.exec('CREATE TABLE IF NOT EXISTS `authorization` (`id` INTEGER PRIMARY KEY, `token` VARCHAR(255) NOT NULL, `time` VARCHAR(255) NOT NULL)')
-        db.exec('CREATE TABLE IF NOT EXISTS `sessions` (`id` VARCHAR(64) PRIMARY KEY, `device_key` VARCHAR(255), `initialized` INTEGER DEFAULT 0, `created_at` INTEGER NOT NULL, `last_seen` INTEGER NOT NULL)')
+        if (!isDatabaseInitialized) {
+            db.exec('CREATE TABLE IF NOT EXISTS `devices` (`id` INTEGER PRIMARY KEY, `key` VARCHAR(255) NOT NULL, `token` VARCHAR(255) NOT NULL, `device_type` VARCHAR(20) DEFAULT \'ios\', `updated_at` INTEGER DEFAULT 0, UNIQUE (`key`))')
+            try { db.exec('ALTER TABLE `devices` ADD COLUMN `device_type` VARCHAR(20) DEFAULT \'ios\'') } catch (error) {}
+            try { db.exec('ALTER TABLE `devices` ADD COLUMN `updated_at` INTEGER DEFAULT 0') } catch (error) {}
+            db.exec('CREATE TABLE IF NOT EXISTS `authorization` (`id` INTEGER PRIMARY KEY, `token` VARCHAR(255) NOT NULL, `time` VARCHAR(255) NOT NULL)')
+            db.exec('CREATE TABLE IF NOT EXISTS `sessions` (`id` VARCHAR(64) PRIMARY KEY, `device_key` VARCHAR(255), `initialized` INTEGER DEFAULT 0, `created_at` INTEGER NOT NULL, `last_seen` INTEGER NOT NULL)')
+        }
 
         this.countAll = async () => {
             const query = 'SELECT COUNT(*) as rowCount FROM `devices`'
@@ -943,31 +1048,40 @@ class Database {
         this.deviceTokenByKey = async (key) => {
             const device_key = (key || '').replace(/[^a-zA-Z0-9]/g, '') || '_PLACE_HOLDER_'
 
-            if (device_key && cachedDeviceToken[device_key]) {
-                return cachedDeviceToken[device_key]
+            if (device_key && cachedDeviceInfo[device_key]) {
+                return cachedDeviceInfo[device_key]
             }
 
-            const query = 'SELECT `token` FROM `devices` WHERE `key` = ?'
+            const query = 'SELECT `token`, `device_type` FROM `devices` WHERE `key` = ?'
             const result = await db.prepare(query).bind(device_key).run()
 
             if (result.results.length > 0) {
-                cachedDeviceToken[device_key] = result.results[0].token
+                const deviceInfo = {
+                    'token': result.results[0].token,
+                    'type': result.results[0].device_type || 'ios',
+                }
+                
+                cachedDeviceInfo[device_key] = deviceInfo
 
-                return result.results[0].token
+                return deviceInfo
             }
             
             return undefined
         }
 
-        this.saveDeviceTokenByKey = async (key, token) => {
+        this.saveDeviceTokenByKey = async (key, token, deviceType) => {
+            const timestamp = util.getTimestamp()
             const device_token = (token || '').replace(/[^a-z0-9]/g, '') || ''
-            const query = 'INSERT INTO `devices` (`key`, `token`) VALUES (?, ?) ON CONFLICT(`key`) DO UPDATE SET `token` = EXCLUDED.`token`'
-            const result = await db.prepare(query).bind(key, device_token).run()
+            const query = 'INSERT INTO `devices` (`key`, `token`, `device_type`, `updated_at`) VALUES (?, ?, ?, ?) ON CONFLICT(`key`) DO UPDATE SET `token` = EXCLUDED.`token`, `device_type` = EXCLUDED.`device_type`, `updated_at` = EXCLUDED.`updated_at`'
+            const result = await db.prepare(query).bind(key, device_token, deviceType, timestamp).run()
 
             if (device_token === '') {
-                delete cachedDeviceToken[key]
+                delete cachedDeviceInfo[key]
             } else {
-                cachedDeviceToken[key] = device_token
+                cachedDeviceInfo[key] = {
+                    'token': device_token,
+                    'type': deviceType,
+                }
             }
 
             return result
@@ -978,7 +1092,7 @@ class Database {
             const query = 'DELETE FROM `devices` WHERE `key` = ?'
             const result = await db.prepare(query).bind(device_key).run()
 
-            delete cachedDeviceToken[device_key]
+            delete cachedDeviceInfo[device_key]
 
             return result
         }
@@ -997,7 +1111,8 @@ class Database {
         }
 
         this.authorizationToken = async () => {
-            if (cachedAuthToken && (util.getTimestamp() - cachedAuthToken.timestamp < 3000)) {
+            const timestamp = util.getTimestamp()
+            if (cachedAuthToken && (timestamp - cachedAuthToken.timestamp < 3000)) {
                 return cachedAuthToken.token
             }
 
@@ -1007,7 +1122,7 @@ class Database {
             if (result.results.length > 0) {
                 const tokenTime = parseInt(result.results[0].time)
 
-                if (util.getTimestamp() - tokenTime <= 3000) {
+                if (timestamp - tokenTime <= 3000) {
                     cachedAuthToken = {
                         'token': result.results[0].token,
                         'timestamp': tokenTime,
@@ -1032,6 +1147,8 @@ class Database {
                 }
             }
 
+            if (!sessionId) { return undefined }
+
             const query = 'SELECT `id`, `device_key`, `initialized`, `created_at`, `last_seen` FROM `sessions` WHERE `id` = ? AND `last_seen` > ? AND `created_at` > ?'
             const result = await db.prepare(query).bind(sessionId, timestamp - 3600, timestamp - 86400).run()
 
@@ -1054,11 +1171,11 @@ class Database {
                 cachedMCPSession[sessionId].last_seen = lastSeen ?? timestamp
             } else {
                 cachedMCPSession[sessionId] = {
-                    id: sessionId,
-                    device_key: deviceKey || null,
-                    initialized: initialized ? 1 : 0,
-                    created_at: timestamp,
-                    last_seen: lastSeen ?? timestamp
+                    'id': sessionId,
+                    'device_key': deviceKey || null,
+                    'initialized': initialized ? 1 : 0,
+                    'created_at': timestamp,
+                    'last_seen': lastSeen ?? timestamp,
                 }
             }
 
